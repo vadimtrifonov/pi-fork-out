@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
-import { createBranch, getPendingForkDraft } from "../extensions/fork-out/sessions.ts";
+import { createBranch, getConversation } from "../extensions/fork-out/sessions.ts";
+import { assistantMessage } from "./fixtures.ts";
 
 function sourceSession(t: TestContext): SessionManager {
 	const directory = mkdtempSync(join(tmpdir(), "pi-fork-out-sessions-"));
@@ -17,7 +18,6 @@ test("cloning copies only the selected path, preserves metadata, and leaves the 
 	source.appendModelChange("openai", "gpt-4o");
 	const first = source.appendMessage({ role: "user", content: "First prompt", timestamp: 1 });
 	source.appendCustomEntry("other-extension", { preserved: true });
-	const draft = source.appendCustomEntry("pi-fork-out-fork-draft", { text: "Pending prompt" });
 	source.appendCompaction("Summary", first, 500);
 	const leaf = source.appendThinkingLevelChange("high");
 	source.branch(first);
@@ -26,14 +26,13 @@ test("cloning copies only the selected path, preserves metadata, and leaves the 
 	const parentFile = source.getSessionFile()!;
 	const originalFile = readFileSync(parentFile, "utf8");
 	const originalEntries = structuredClone(source.getEntries());
-	const copyFile = createBranch(source, source.getLeafId()).save();
+	const copyFile = createBranch(getConversation(source)).save();
 	const copy = SessionManager.open(copyFile);
 
 	assert.notEqual(copyFile, parentFile);
 	assert.notEqual(copy.getSessionId(), source.getSessionId());
 	assert.equal(copy.getHeader()!.parentSession, parentFile);
 	assert.equal(copy.getCwd(), source.getCwd());
-	assert.deepEqual(getPendingForkDraft(copy), { id: draft, text: "Pending prompt" });
 	assert.deepEqual(copy.getEntries(), JSON.parse(JSON.stringify(source.getBranch())));
 	assert.equal(copy.getEntry(alternative), undefined);
 	assert.equal(source.getLeafId(), leaf);
@@ -41,24 +40,31 @@ test("cloning copies only the selected path, preserves metadata, and leaves the 
 	assert.equal(readFileSync(parentFile, "utf8"), originalFile);
 });
 
-test("forking excludes the chosen message, stores its draft, and supports the first message", (t) => {
+test("forking at compaction retains the original history and projects only the summary and retained messages", (t) => {
 	const source = sourceSession(t);
-	const first = source.appendMessage({ role: "user", content: "First prompt", timestamp: 1 });
-	const parent = source.appendCustomEntry("other-extension", { value: 1 });
-	const second = source.appendMessage({ role: "user", content: [{ type: "text", text: "Second " }, { type: "text", text: "prompt" }], timestamp: 2 });
-	const choices = [
-		{ entry: source.getEntry(first)!, text: "First prompt" },
-		{ entry: source.getEntry(second)!, text: "Second prompt" },
-	];
+	const first = source.appendMessage({ role: "user", content: "Summarized prompt", timestamp: 1 });
+	source.appendMessage(assistantMessage("Summarized reply"));
+	const kept = source.appendMessage({ role: "user", content: "Retained prompt", timestamp: 2 });
+	const id = source.appendCompaction("Summary", kept, 50000);
+	source.appendMessage(assistantMessage("Later reply"));
 
-	for (const choice of choices) {
-		const copy = SessionManager.open(createBranch(source, choice.entry.parentId, choice.text).save());
-		const expectedHistory = choice.entry.id === first ? [] : source.getBranch(parent);
-		assert.deepEqual(copy.getEntries().slice(0, -1), expectedHistory);
-		assert.equal(copy.getEntry(choice.entry.id), undefined);
-		assert.equal(getPendingForkDraft(copy)?.text, choice.text);
-		assert.equal(copy.getHeader()!.parentSession, source.getSessionFile());
-	}
+	const file = createBranch(getConversation(source), source.getEntry(id)!).save();
+	const copy = SessionManager.open(file);
+	assert.ok(copy.getEntry(first));
+	assert.deepEqual(copy.buildSessionContext().messages.map(message => message.role), ["compactionSummary", "user"]);
+});
+
+test("copying an older fork removes its saved draft text without breaking the entry chain", (t) => {
+	const source = sourceSession(t);
+	source.appendMessage({ role: "user", content: "Earlier prompt", timestamp: 1 });
+	const draft = source.appendCustomEntry("pi-fork-out-fork-draft", { text: "Discarded text" });
+	source.appendCustomEntry("pi-fork-out-fork-draft-applied", { draftId: draft });
+	source.appendMessage({ role: "user", content: "Revised text", timestamp: 2 });
+
+	const file = createBranch(getConversation(source)).save();
+	assert.ok(!readFileSync(file, "utf8").includes("Discarded text"));
+	assert.deepEqual(SessionManager.open(file).getBranch().map(e => e.id), source.getBranch().map(e => e.id));
+	assert.ok(readFileSync(source.getSessionFile()!, "utf8").includes("Discarded text"));
 });
 
 test("a relative session directory stays anchored to the process cwd, not the project", (t) => {
@@ -67,7 +73,7 @@ test("a relative session directory stays anchored to the process cwd, not the pr
 	const source = SessionManager.create(project, relative(process.cwd(), dir));
 	const leaf = source.appendMessage({ role: "user", content: "Hello", timestamp: 1 });
 
-	const file = createBranch(source, source.getLeafId()).save();
+	const file = createBranch(getConversation(source)).save();
 	assert.equal(dirname(file), dir);
 	const copy = SessionManager.open(file);
 	assert.equal(copy.getCwd(), project);
@@ -75,28 +81,26 @@ test("a relative session directory stays anchored to the process cwd, not the pr
 	assert.equal(copy.getLeafId(), leaf);
 });
 
-test("copies include unflushed setup entries and reject non-persistent sources", (t) => {
+test("a saved parent can branch into a new session directory before the first prompt", (t) => {
 	const source = sourceSession(t);
-	source.appendModelChange("openai", "gpt-4o");
-	assert.ok(!existsSync(source.getSessionFile()!));
-	const copyFile = createBranch(source, source.getLeafId()).save();
-	assert.deepEqual(SessionManager.open(copyFile).getEntries(), source.getEntries());
-	assert.ok(!existsSync(source.getSessionFile()!));
-	assert.throws(() => createBranch(SessionManager.inMemory(source.getCwd()), null), /persistence is disabled/);
+	const setup = source.appendModelChange("openai", "gpt-4o");
+	const first = source.appendMessage({ role: "user", content: "First prompt", timestamp: 1 });
+	const dir = join(source.getCwd(), "new-store");
+	const resumed = SessionManager.open(source.getSessionFile()!, dir);
+	rmSync(dir, { recursive: true, force: true });
+	const copy = SessionManager.open(createBranch(getConversation(resumed), resumed.getEntry(first)!).save());
+	assert.deepEqual(copy.getEntries(), [source.getEntry(setup)]);
+	assert.equal(copy.getHeader()!.parentSession, source.getSessionFile());
+	assert.throws(() => getConversation(copy), /Send a message/);
 });
 
-test("draft application and later drafts are evaluated only on the active branch", (t) => {
+test("a deleted session file cannot become the parent of a new fork", (t) => {
 	const source = sourceSession(t);
-	const first = source.appendCustomEntry("pi-fork-out-fork-draft", { text: "First draft" });
-	assert.deepEqual(getPendingForkDraft(source), { id: first, text: "First draft" });
-	const applied = source.appendCustomEntry("pi-fork-out-fork-draft-applied", { draftId: first });
-	assert.equal(getPendingForkDraft(source), undefined);
+	source.appendMessage({ role: "user", content: "Hello", timestamp: 1 });
+	rmSync(source.getSessionFile()!);
+	assert.throws(() => getConversation(source), /parent session file is missing/);
+});
 
-	source.branch(first);
-	const second = source.appendCustomEntry("pi-fork-out-fork-draft", { text: "Second draft" });
-	source.appendCustomEntry("pi-fork-out-fork-draft", { text: 42 });
-	source.appendCustomEntry("pi-fork-out-fork-draft-applied", null);
-	assert.deepEqual(getPendingForkDraft(source), { id: second, text: "Second draft" });
-	source.branch(applied);
-	assert.equal(getPendingForkDraft(source), undefined);
+test("non-persistent sessions cannot be copied", () => {
+	assert.throws(() => getConversation(SessionManager.inMemory()), /persistence is disabled/);
 });

@@ -3,9 +3,8 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { parseArgs, SessionManager, type ExtensionAPI, type ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import { parseArgs, SessionManager, type ExtensionAPI, type ExtensionCommandContext, type SessionStartEvent } from "@earendil-works/pi-coding-agent";
 import extension from "../extensions/fork-out/index.ts";
-import { getPendingForkDraft } from "../extensions/fork-out/sessions.ts";
 import type { LaunchRequest } from "../extensions/fork-out/terminals/index.ts";
 import { herdr } from "../extensions/fork-out/terminals/herdr.ts";
 import { assistantMessage } from "./fixtures.ts";
@@ -37,7 +36,7 @@ function harness(t: TestContext) {
 	});
 	const commands = new Map<string, Command>();
 	const notifications: { message: string; level?: string }[] = [];
-	let start!: (event: { type: "session_start" }, ctx: ExtensionCommandContext) => void | Promise<void>;
+	let start!: (event: SessionStartEvent, ctx: ExtensionCommandContext) => void | Promise<void>;
 	const ui = {
 		notify(message: string, level?: string) { notifications.push({ message, level }); },
 		custom: t.mock.fn(async (): Promise<string | undefined> => undefined),
@@ -47,9 +46,13 @@ function harness(t: TestContext) {
 	extension({
 		on(_event: string, handler: typeof start) { start = handler; },
 		registerCommand(name: string, command: Command) { commands.set(name, command); },
-		appendEntry(customType: string, data: unknown) { (ctx.sessionManager as SessionManager).appendCustomEntry(customType, data); },
 	} as unknown as ExtensionAPI);
-	return { source, ctx, ui, commands, notifications, start: () => start({ type: "session_start" }, ctx) };
+	return {
+		source, ctx, ui, commands, notifications,
+		start(reason: SessionStartEvent["reason"] = "startup") {
+			return start({ type: "session_start", reason }, ctx);
+		},
+	};
 }
 
 test("both commands complete only unfinished destinations", async (t) => {
@@ -61,59 +64,46 @@ test("both commands complete only unfinished destinations", async (t) => {
 	}
 });
 
-test("clone-out opens a copy at the current position in a right-hand pane", async (t) => {
+test("clone-out copies the current leaf into a right-hand pane without opening a picker or drafting it", async (t) => {
 	const h = harness(t);
-	h.source.appendMessage({ role: "user", content: "First prompt", timestamp: 1 });
-	const leaf = h.source.appendMessage({ role: "user", content: "Second prompt", timestamp: 2 });
-	const parentFile = h.source.getSessionFile()!;
-	const original = readFileSync(parentFile, "utf8");
+	const leaf = h.source.appendMessage({ role: "user", content: "Prompt", timestamp: 1 });
 	const launch = mockLaunch(t);
-
 	await h.commands.get("clone-out")!.handler("", h.ctx);
 
-	assert.equal(launch.mock.callCount(), 1);
 	const [request] = launch.mock.calls[0].arguments;
 	assert.equal(request.cwd, h.ctx.cwd);
 	assert.equal(request.destination, "right");
-	assert.ok(existsSync(launchedFile(request)));
-	const copy = SessionManager.open(launchedFile(request));
-	assert.equal(copy.getHeader()!.parentSession, parentFile);
-	assert.equal(copy.getLeafId(), leaf);
-	assert.equal(getPendingForkDraft(copy), undefined);
+	h.ctx.sessionManager = SessionManager.open(launchedFile(request));
+	assert.equal(h.ctx.sessionManager.getLeafId(), leaf);
+	await h.start();
+	assert.equal(h.ui.setEditorText.mock.callCount(), 0);
 	assert.equal(h.ui.custom.mock.callCount(), 0);
-	const notification = h.notifications.at(-1)!;
-	assert.equal(notification.level, "info");
-	assert.ok(notification.message.trim());
-	assert.equal(h.source.getLeafId(), leaf);
-	assert.equal(readFileSync(parentFile, "utf8"), original);
+	assert.equal(h.notifications.at(-1)?.level, "info");
 });
 
-test("fork-out opens the selected history and draft at the requested destination", async (t) => {
+test("fork-out opens before the selected prompt and restores it only in the editor", async (t) => {
 	const h = harness(t);
 	const first = h.source.appendMessage({ role: "user", content: "First prompt", timestamp: 1 });
-	const selected = h.source.appendMessage({ role: "user", content: "Second prompt", timestamp: 2 });
+	const prompt = "Second prompt\nΩ '$(exit 9)'";
+	const selected = h.source.appendMessage({ role: "user", content: prompt, timestamp: 2 });
 	h.ui.custom.mock.mockImplementation(async () => selected);
-	const parentFile = h.source.getSessionFile()!;
-	const original = readFileSync(parentFile, "utf8");
 	const launch = mockLaunch(t);
-
 	await h.commands.get("fork-out")!.handler("down", h.ctx);
 
-	assert.equal(launch.mock.callCount(), 1);
 	const [request] = launch.mock.calls[0].arguments;
-	assert.equal(request.cwd, h.ctx.cwd);
 	assert.equal(request.destination, "down");
-	assert.ok(existsSync(launchedFile(request)));
-	const copy = SessionManager.open(launchedFile(request));
-	assert.equal(copy.getHeader()!.parentSession, parentFile);
-	assert.ok(copy.getEntry(first));
-	assert.equal(copy.getEntry(selected), undefined);
-	assert.equal(getPendingForkDraft(copy)?.text, "Second prompt");
-	const notification = h.notifications.at(-1)!;
-	assert.equal(notification.level, "info");
-	assert.ok(notification.message.trim());
-	assert.equal(h.source.getLeafId(), selected);
-	assert.equal(readFileSync(parentFile, "utf8"), original);
+	assert.ok(!request.argv.join(" ").includes("Second prompt"));
+	const file = launchedFile(request);
+	const copy = SessionManager.open(file);
+	assert.deepEqual(copy.getEntries(), h.source.getBranch(first));
+	h.ctx.sessionManager = copy;
+	await h.start();
+	assert.deepEqual(h.ui.setEditorText.mock.calls[0].arguments, [prompt]);
+	copy.appendMessage({ role: "user", content: "Revised", timestamp: 3 });
+	assert.ok(!readFileSync(file, "utf8").includes("Second prompt"));
+	h.ctx.sessionManager = SessionManager.open(file);
+	await h.start();
+	assert.equal(h.ui.setEditorText.mock.callCount(), 1, "replaying the launch command must not restore the draft");
 });
 
 test("rejected launch arguments leave neither a session copy nor a pending draft", async (t) => {
@@ -130,120 +120,65 @@ test("rejected launch arguments leave neither a session copy nor a pending draft
 	assert.deepEqual(readdirSync(h.source.getSessionDir()), [basename(h.source.getSessionFile()!)]);
 });
 
-test("launch failure keeps the session copy and reports its path", async (t) => {
+test("a failed dispatch keeps the fork and /resume restores its draft only once", async (t) => {
 	const h = harness(t);
-	h.source.appendMessage({ role: "user", content: "Prompt", timestamp: 1 });
+	const selected = h.source.appendMessage({ role: "user", content: "Prompt", timestamp: 1 });
+	h.ui.custom.mock.mockImplementation(async () => selected);
 	const launch = mockLaunch(t, new Error("adapter failed"));
 
-	await h.commands.get("clone-out")!.handler("", h.ctx);
+	await h.commands.get("fork-out")!.handler("", h.ctx);
 
 	assert.equal(launch.mock.callCount(), 1);
 	const sessionFile = launchedFile(launch.mock.calls[0].arguments[0]);
-	assert.ok(existsSync(sessionFile));
-	assert.equal(SessionManager.open(sessionFile).getHeader()!.parentSession, h.source.getSessionFile());
 	const notification = h.notifications.at(-1)!;
 	assert.equal(notification.level, "error");
 	assert.match(notification.message, /adapter failed/);
 	assert.ok(notification.message.includes(sessionFile));
+
+	const copy = SessionManager.open(sessionFile);
+	h.ctx.sessionManager = copy;
+	await h.start("resume");
+	assert.deepEqual(h.ui.setEditorText.mock.calls[0]?.arguments, ["Prompt"]);
+	copy.appendMessage({ role: "user", content: "Replacement", timestamp: 2 });
+	h.ctx.sessionManager = SessionManager.open(sessionFile);
+	await h.start();
+	assert.equal(h.ui.setEditorText.mock.callCount(), 1);
 });
 
-test("forking after an assistant reply preserves the full history and opens without a draft", async (t) => {
+test("forking at an assistant response includes the reply but not later messages", async (t) => {
 	const h = harness(t);
 	h.source.appendMessage({ role: "user", content: "Review the file", timestamp: 1 });
-	h.source.appendMessage(assistantMessage("Checking the file", {
-		stopReason: "toolUse",
-		content: [{ type: "toolCall", id: "read-1", name: "read", arguments: { path: "index.ts" } }],
-	}));
-	h.source.appendMessage({ role: "toolResult", toolCallId: "read-1", toolName: "read", content: [{ type: "text", text: "File contents" }], isError: false, timestamp: 2 });
-	const reply = h.source.appendMessage(assistantMessage("", {
-		content: [{ type: "thinking", thinking: "Reasoning", thinkingSignature: "signature" }, { type: "text", text: "The review is complete.\nNo changes are needed." }],
-		endTurn: true,
-	}));
-	const later = h.source.appendMessage({ role: "user", content: "Next question", timestamp: 3 });
-	const parentFile = h.source.getSessionFile()!;
-	const original = readFileSync(parentFile, "utf8");
+	const reply = h.source.appendMessage(assistantMessage("No changes needed."));
+	h.source.appendMessage({ role: "user", content: "Next question", timestamp: 3 });
 	h.ui.custom.mock.mockImplementation(async () => reply);
 	const launch = mockLaunch(t);
 	await h.commands.get("fork-out")!.handler("tab", h.ctx);
-	assert.equal(launch.mock.callCount(), 1);
-	const request = launch.mock.calls[0].arguments[0];
+
+	const [request] = launch.mock.calls[0].arguments;
 	assert.equal(request.destination, "tab");
-	const copy = SessionManager.open(launchedFile(request));
-	assert.deepEqual(copy.getEntries(), h.source.getBranch(reply));
-	assert.equal(copy.getEntry(later), undefined);
-	assert.equal(copy.getHeader()!.parentSession, parentFile);
-	assert.equal(getPendingForkDraft(copy), undefined);
-	h.ctx.sessionManager = copy;
+	h.ctx.sessionManager = SessionManager.open(launchedFile(request));
+	assert.deepEqual(h.ctx.sessionManager.getEntries(), h.source.getBranch(reply));
 	await h.start();
 	assert.equal(h.ui.setEditorText.mock.callCount(), 0);
-	assert.equal(h.source.getLeafId(), later);
-	assert.equal(readFileSync(parentFile, "utf8"), original);
 });
 
-test("forking at a historical draft marker keeps the entry without restoring its draft", async (t) => {
+test("forking at the first prompt opens an empty history and restores text only in the TUI", async (t) => {
 	const h = harness(t);
-	h.source.appendMessage({ role: "user", content: "Earlier context", timestamp: 1 });
-	const draft = h.source.appendCustomEntry("pi-fork-out-fork-draft", { text: "Historical prompt" });
-	await h.start();
-	assert.equal(getPendingForkDraft(h.source), undefined);
-	const editorCalls = h.ui.setEditorText.mock.callCount();
-	const leaf = h.source.appendMessage({ role: "user", content: "Submitted prompt", timestamp: 2 });
-	const original = readFileSync(h.source.getSessionFile()!, "utf8");
-	h.ui.custom.mock.mockImplementation(async () => draft);
+	const first = h.source.appendMessage({
+		role: "user", content: [{ type: "text", text: "Part " }, { type: "text", text: "two" }], timestamp: 1,
+	});
+	h.ui.custom.mock.mockImplementation(async () => first);
 	const launch = mockLaunch(t);
-
-	await h.commands.get("fork-out")!.handler("tab", h.ctx);
-
-	assert.equal(launch.mock.callCount(), 1);
-	const copy = SessionManager.open(launchedFile(launch.mock.calls[0].arguments[0]));
-	assert.deepEqual(copy.getEntry(draft), h.source.getEntry(draft));
-	assert.equal(copy.getEntry(leaf), undefined);
-	assert.equal(getPendingForkDraft(copy), undefined);
-	h.ctx.sessionManager = copy;
+	await h.commands.get("fork-out")!.handler("", h.ctx);
+	const request = launch.mock.calls[0].arguments[0];
+	h.ctx.sessionManager = SessionManager.open(launchedFile(request));
+	assert.deepEqual(h.ctx.sessionManager.getEntries(), []);
+	h.ctx.mode = "rpc";
 	await h.start();
-	assert.equal(h.ui.setEditorText.mock.callCount(), editorCalls);
-	assert.equal(h.source.getLeafId(), leaf);
-	assert.equal(readFileSync(h.source.getSessionFile()!, "utf8"), original);
-});
-
-test("forking after compaction preserves compacted context without a draft", async (t) => {
-	for (const keepRecent of [true, false]) {
-		await t.test(keepRecent ? "retained messages" : "summary only", async (t) => {
-			const h = harness(t);
-			h.source.appendMessage({ role: "system", content: "System checkpoint", timestamp: 0 });
-			const old = h.source.appendMessage({ role: "user", content: "Summarized prompt", timestamp: 1 });
-			h.source.appendMessage(assistantMessage("Summarized reply"));
-			const kept = h.source.appendMessage({ role: "user", content: "Retained prompt", timestamp: 2 });
-			h.source.appendMessage(assistantMessage("Retained reply"));
-			const summary = "Decisions and progress so far.";
-			const compaction = h.source.appendCompaction(summary, keepRecent ? kept : null, 50000);
-			const later = h.source.appendMessage({ role: "user", content: "Later prompt", timestamp: 3 });
-			const parentFile = h.source.getSessionFile()!;
-			const original = readFileSync(parentFile, "utf8");
-			h.ui.custom.mock.mockImplementation(async () => compaction);
-			const launch = mockLaunch(t);
-			await h.commands.get("fork-out")!.handler("tab", h.ctx);
-			assert.equal(launch.mock.callCount(), 1);
-			const copy = SessionManager.open(launchedFile(launch.mock.calls[0].arguments[0]));
-			assert.deepEqual(copy.getEntries(), JSON.parse(JSON.stringify(h.source.getBranch(compaction))));
-			assert.ok(copy.getEntry(old), "raw pre-compaction history is preserved");
-			assert.equal(copy.getEntry(later), undefined);
-			assert.equal(copy.getHeader()!.parentSession, parentFile);
-			assert.equal(getPendingForkDraft(copy), undefined);
-			const context = copy.buildSessionContext().messages;
-			assert.deepEqual(context.map((message) => message.role), keepRecent
-				? ["system", "compactionSummary", "user", "assistant"]
-				: ["system", "compactionSummary"]);
-			assert.equal(context[0].role === "system" && context[0].content, "System checkpoint");
-			assert.equal(context[1].role === "compactionSummary" && context[1].summary, summary);
-			if (keepRecent) assert.equal(context[2].role === "user" && context[2].content, "Retained prompt");
-			h.ctx.sessionManager = copy;
-			await h.start();
-			assert.equal(h.ui.setEditorText.mock.callCount(), 0);
-			assert.equal(h.source.getLeafId(), later);
-			assert.equal(readFileSync(parentFile, "utf8"), original);
-		});
-	}
+	assert.equal(h.ui.setEditorText.mock.callCount(), 0);
+	h.ctx.mode = "tui";
+	await h.start();
+	assert.deepEqual(h.ui.setEditorText.mock.calls[0].arguments, ["Part two"]);
 });
 
 test("invalid destinations, cancelled selection, and non-interactive mode create no copies or launches", async (t) => {
@@ -264,19 +199,17 @@ test("invalid destinations, cancelled selection, and non-interactive mode create
 	assert.deepEqual(readdirSync(h.source.getSessionDir()), files);
 });
 
-test("session startup restores the fork draft only once and only in the interactive editor", async (t) => {
+test("neither command opens a picker or creates a file for a setup-only session", async (t) => {
 	const h = harness(t);
-	h.source.appendMessage({ role: "user", content: "Earlier prompt", timestamp: 1 });
-	h.source.appendCustomEntry("pi-fork-out-fork-draft", { text: "Edit this prompt" });
-	h.ctx.mode = "rpc";
-	await h.start();
-	assert.equal(h.ui.setEditorText.mock.callCount(), 0);
-	assert.ok(getPendingForkDraft(h.source));
-	h.ctx.mode = "tui";
-	await h.start();
-	assert.deepEqual(h.ui.setEditorText.mock.calls[0].arguments, ["Edit this prompt"]);
-	h.ctx.sessionManager = SessionManager.open(h.source.getSessionFile()!);
-	await h.start();
-	assert.equal(h.ui.setEditorText.mock.callCount(), 1);
-	assert.equal(getPendingForkDraft(h.ctx.sessionManager), undefined);
+	h.source.appendModelChange("openai", "gpt-4o");
+	h.source.appendThinkingLevelChange("high");
+	const launch = mockLaunch(t);
+	for (const name of ["clone-out", "fork-out"]) {
+		await h.commands.get(name)!.handler("", h.ctx);
+		assert.match(h.notifications.at(-1)!.message, /Send a message/);
+	}
+	assert.equal(h.ui.custom.mock.callCount(), 0);
+	assert.equal(launch.mock.callCount(), 0);
+	const dir = h.source.getSessionDir();
+	assert.deepEqual(existsSync(dir) ? readdirSync(dir) : [], []);
 });

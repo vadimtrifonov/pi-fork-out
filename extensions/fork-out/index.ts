@@ -1,102 +1,56 @@
-import { contentText } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { selectForkEntry } from "./picker.ts";
 import { getPiInvocation } from "./pi-command.ts";
-import { createBranch, getPendingForkDraft, markForkDraftApplied } from "./sessions.ts";
+import { createBranch, getConversation, takeDraft } from "./sessions.ts";
 import { completeDestination, resolveTarget } from "./terminals/index.ts";
 
-function parseTarget(
+async function openBranch(
 	command: "clone-out" | "fork-out",
 	args: string,
 	ctx: ExtensionCommandContext,
-): ReturnType<typeof resolveTarget> | undefined {
-	if (ctx.mode !== "tui") {
-		ctx.ui.notify(`/${command} requires interactive mode`, "error");
-		return undefined;
-	}
-	try {
-		return resolveTarget(args);
-	} catch (error) {
-		ctx.ui.notify(`/${command}: ${error instanceof Error ? error.message : String(error)}`, "error");
-		return undefined;
-	}
-}
-
-async function openBranch(
-	action: "Clone" | "Fork",
-	ctx: ExtensionCommandContext,
-	target: ReturnType<typeof resolveTarget>,
-	leafId: string | null,
-	draftText?: string | null,
 ): Promise<void> {
 	let sessionFile: string | undefined;
 	try {
-		const branch = createBranch(ctx.sessionManager, leafId, draftText);
+		if (ctx.mode !== "tui") throw new Error("This command requires interactive mode");
+		const { adapter, destination, location } = resolveTarget(args);
+		const conversation = getConversation(ctx.sessionManager);
+		const clone = command === "clone-out";
+		const selected = clone ? undefined : await selectForkEntry(ctx, conversation.entries);
+		if (!clone && !selected) return;
+
+		const branch = createBranch(conversation, selected);
 		const { cwd, argv } = getPiInvocation(ctx.cwd, branch.file);
-		const { adapter, destination, location } = target;
 		const launch = adapter.prepareLaunch({ cwd, argv, destination });
 
 		sessionFile = branch.save();
 		await launch();
 
-		ctx.ui.notify(`Opened ${action.toLowerCase()} in a new ${location}`, "info");
+		ctx.ui.notify(`Opened ${clone ? "clone" : "fork"} in a new ${location}`, "info");
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
 		const kept = sessionFile ? `\nSession copy kept at: ${sessionFile}` : "";
-		ctx.ui.notify(`${action} failed: ${message}${kept}`, "error");
+		ctx.ui.notify(`/${command}: ${message}${kept}`, "error");
 	}
 }
 
 export default function (pi: ExtensionAPI) {
-	pi.on("session_start", (_event, ctx) => {
+	pi.on("session_start", async (_event, ctx) => {
 		if (ctx.mode !== "tui") return;
-		const draft = getPendingForkDraft(ctx.sessionManager);
-		if (!draft) return;
-
-		markForkDraftApplied(pi, draft);
-		ctx.ui.setEditorText(draft.text);
+		const draft = await takeDraft(ctx.sessionManager);
+		if (draft !== undefined) ctx.ui.setEditorText(draft);
 	});
 
 	pi.registerCommand("clone-out", {
 		description:
 			"Clone the current session into a new pane, tab, or window (default: pane to the right)",
 		getArgumentCompletions: completeDestination,
-		handler: async (args, ctx) => {
-			const target = parseTarget("clone-out", args, ctx);
-			if (!target) return;
-
-			const leafId = ctx.sessionManager.getLeafId();
-			if (!leafId) {
-				ctx.ui.notify("Nothing to clone yet", "error");
-				return;
-			}
-
-			await openBranch("Clone", ctx, target, leafId);
-		},
+		handler: (args, ctx) => openBranch("clone-out", args, ctx),
 	});
 
 	pi.registerCommand("fork-out", {
 		description:
 			"Fork from the active branch into a new pane, tab, or window (default: pane to the right)",
 		getArgumentCompletions: completeDestination,
-		handler: async (args, ctx) => {
-			const target = parseTarget("fork-out", args, ctx);
-			if (!target) return;
-
-			const entries = ctx.sessionManager.getBranch();
-			if (entries.length === 0) {
-				ctx.ui.notify("Nothing to fork yet", "error");
-				return;
-			}
-
-			const entry = await selectForkEntry(ctx, entries);
-			if (!entry) return;
-
-			if (entry.type === "message" && entry.message.role === "user") {
-				await openBranch("Fork", ctx, target, entry.parentId, contentText(entry.message.content, ""));
-			} else {
-				await openBranch("Fork", ctx, target, entry.id, null);
-			}
-		},
+		handler: (args, ctx) => openBranch("fork-out", args, ctx),
 	});
 }
