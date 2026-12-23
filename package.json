@@ -20,6 +20,7 @@
     "windows-terminal",
     "ghostty",
     "herdr",
+    "rex",
     "session-branching"
   ],
   "files": [

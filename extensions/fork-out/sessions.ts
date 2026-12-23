@@ -1,4 +1,4 @@
-import { writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { SessionManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 const FORK_DRAFT = "pi-fork-out-fork-draft";
@@ -30,6 +30,7 @@ export function createBranch(source: SessionSource, leafId: string | null, draft
 
 	// The child needs a --session file even when only setup or draft entries exist.
 	const entries = [header, ...snapshot.getEntries()];
+	mkdirSync(branch.getSessionDir(), { recursive: true });
 	writeFileSync(sessionFile, `${entries.map((entry) => JSON.stringify(entry)).join("\n")}\n`, {
 		encoding: "utf8",
 		flag: "wx",

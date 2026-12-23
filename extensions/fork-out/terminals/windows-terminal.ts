@@ -13,8 +13,8 @@ export const windowsTerminal: TerminalAdapter = {
 			const child = spawn("wt.exe", args, {
 				detached: true,
 				stdio: "ignore",
-				// A Terminal child is outside Herdr and must not target its parent’s pane.
-				env: Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith("HERDR_"))),
+				// A separate terminal must not target the parent multiplexer’s pane.
+				env: Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(HERDR|REX)_/i.test(key))),
 				// SW_HIDE also hides a newly created Terminal window.
 				windowsHide: destination !== "window",
 			});

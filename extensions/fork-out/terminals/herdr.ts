@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import type { TerminalAdapter } from "./index.ts";
+import { quotePowerShell } from "./pi-command.ts";
 
 type HerdrResult = {
 	pane?: { pane_id?: string; workspace_id?: string };
@@ -29,8 +30,7 @@ async function query(args: string[]): Promise<HerdrResult> {
 
 // Herdr panes run PowerShell by default on Windows and the user's Unix shell elsewhere.
 function quote(value: string): string {
-	// PowerShell also reads the typographic quotes U+2018 to U+201B as single quotes.
-	if (process.platform === "win32") return `'${value.replace(/['\u2018-\u201b]/g, "$&$&")}'`;
+	if (process.platform === "win32") return quotePowerShell(value);
 	// Backslashes leave the quotes too: fish, unlike bash and zsh, reads them as escapes inside single quotes.
 	return `'${value.replace(/['\\]/g, "'\\$&'")}'`;
 }

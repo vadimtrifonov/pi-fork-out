@@ -1,5 +1,6 @@
 import { ghostty } from "./ghostty.ts";
 import { herdr } from "./herdr.ts";
+import { rex } from "./rex.ts";
 import { windowsTerminal } from "./windows-terminal.ts";
 
 export type Destination = "right" | "down" | "tab" | "window";
@@ -21,8 +22,8 @@ export interface LaunchTarget {
 	destination: Destination;
 }
 
-// Herdr owns panes and tabs even when an outer terminal's environment is inherited.
-const adapters = [herdr, ghostty, windowsTerminal];
+// Multiplexers own panes and tabs even when an outer terminal's environment is inherited.
+const adapters = [herdr, rex, ghostty, windowsTerminal];
 
 export function resolveTarget(
 	args: string,
@@ -40,10 +41,9 @@ export function resolveTarget(
 	}
 	const adapter = adapters.find((candidate) => candidate.isCurrent(env, platform));
 	if (!adapter) {
-		throw new Error(platform === "win32"
-			? "Run this command inside Herdr or Windows Terminal to create a pane or tab"
-			: platform === "darwin" ? "Run this command inside Herdr or Ghostty to create a pane or tab"
-			: "Run this command inside Herdr to create a pane or tab");
+		const terminals = platform === "win32" ? "Herdr, Rex, or Windows Terminal"
+			: platform === "darwin" ? "Herdr, Rex, or Ghostty" : "Herdr or Rex";
+		throw new Error(`Run this command inside ${terminals} to create a pane or tab`);
 	}
 	return { adapter, destination };
 }

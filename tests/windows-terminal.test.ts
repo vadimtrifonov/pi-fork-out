@@ -27,12 +27,10 @@ function mockSpawn(t: TestContext, error?: Error) {
 	return { calls, unref };
 }
 
-test("Windows Terminal launches each destination without inheriting Herdr context", async (t) => {
-	const previousHerdr = process.env.HERDR_ENV;
-	process.env.HERDR_ENV = "1";
-	t.after(() => {
-		if (previousHerdr === undefined) delete process.env.HERDR_ENV; else process.env.HERDR_ENV = previousHerdr;
-	});
+test("Windows Terminal launches each destination without inheriting multiplexer context", async (t) => {
+	const previous = process.env;
+	process.env = { ...previous, HERDR_ENV: "1", REX_BLOCK: "block:parent", REX_SERVER: "local" };
+	t.after(() => { process.env = previous; });
 	const { calls, unref } = mockSpawn(t);
 	const destinations = [
 		{ destination: "right", args: ["--window", "0", "split-pane", "--vertical"], windowsHide: true },
@@ -51,11 +49,12 @@ test("Windows Terminal launches each destination without inheriting Herdr contex
 		assert.equal(call.options.windowsHide, windowsHide);
 		assert.equal(call.options.detached, true);
 		assert.equal(call.options.stdio, "ignore");
-		assert.ok(Object.keys(call.options.env!).every((key) => !key.toUpperCase().startsWith("HERDR_")));
+		assert.ok(Object.keys(call.options.env!).every((key) => !/^(HERDR|REX)_/i.test(key)));
 		const pathKey = Object.keys(process.env).find((key) => key.toUpperCase() === "PATH")!;
 		assert.equal(call.options.env![pathKey], process.env[pathKey]);
 	}
 	assert.equal(process.env.HERDR_ENV, "1", "Do not change the parent environment");
+	assert.equal(process.env.REX_BLOCK, "block:parent");
 	assert.equal(unref.mock.callCount(), destinations.length);
 });
 
