@@ -1,4 +1,5 @@
 import { mkdirSync, writeFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { SessionManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 const FORK_DRAFT = "pi-fork-out-fork-draft";
@@ -8,7 +9,7 @@ type SessionSource = ExtensionContext["sessionManager"];
 type ForkDraft = { id: string; text: string };
 
 // Omit draftText to preserve draft state; pass null to fork without an inherited draft.
-export function createBranch(source: SessionSource, leafId: string | null, draftText?: string | null): string {
+export function createBranch(source: SessionSource, leafId: string | null, draftText?: string | null) {
 	const parentSession = source.getSessionFile();
 	if (!parentSession) throw new Error("Session persistence is disabled; start Pi without --no-session");
 
@@ -23,19 +24,21 @@ export function createBranch(source: SessionSource, leafId: string | null, draft
 		snapshot.appendCustomEntry(FORK_DRAFT, { text: draftText });
 	}
 
-	const branch = SessionManager.create(source.getCwd(), source.getSessionDir(), { parentSession });
-	const sessionFile = branch.getSessionFile();
+	const branch = SessionManager.create(source.getCwd(), resolve(source.getSessionDir()), { parentSession: resolve(parentSession) });
+	const file = branch.getSessionFile();
 	const header = branch.getHeader();
-	if (!sessionFile || !header) throw new Error("Could not create the branched session");
+	if (!file || !header) throw new Error("Could not create the branched session");
 
-	// The child needs a --session file even when only setup or draft entries exist.
-	const entries = [header, ...snapshot.getEntries()];
-	mkdirSync(branch.getSessionDir(), { recursive: true });
-	writeFileSync(sessionFile, `${entries.map((entry) => JSON.stringify(entry)).join("\n")}\n`, {
-		encoding: "utf8",
-		flag: "wx",
-	});
-	return sessionFile;
+	return {
+		file,
+		save() {
+			// The child needs a --session file even when only setup or draft entries exist.
+			const lines = [header, ...snapshot.getEntries()].map((entry) => JSON.stringify(entry));
+			mkdirSync(branch.getSessionDir(), { recursive: true });
+			writeFileSync(file, `${lines.join("\n")}\n`, { flag: "wx" });
+			return file;
+		},
+	};
 }
 
 export function getPendingForkDraft(source: SessionSource): ForkDraft | undefined {

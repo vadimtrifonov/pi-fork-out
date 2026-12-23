@@ -1,26 +1,15 @@
 import { contentText } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { selectForkEntry } from "./picker.ts";
+import { getPiInvocation } from "./pi-command.ts";
 import { createBranch, getPendingForkDraft, markForkDraftApplied } from "./sessions.ts";
-import { resolveTarget, type LaunchTarget } from "./terminals/index.ts";
-
-function completeDestination(prefix: string) {
-	const choices = [
-		{ value: "right", description: "New pane to the right" },
-		{ value: "down", description: "New pane below" },
-		{ value: "tab", description: "New tab" },
-		{ value: "window", description: "New terminal window" },
-	];
-	const query = prefix.trimStart().toLowerCase();
-	const matches = choices.filter(({ value }) => value !== query && value.startsWith(query));
-	return matches.length > 0 ? matches.map((choice) => ({ ...choice, label: choice.value })) : null;
-}
+import { completeDestination, resolveTarget } from "./terminals/index.ts";
 
 function parseTarget(
 	command: "clone-out" | "fork-out",
 	args: string,
 	ctx: ExtensionCommandContext,
-): LaunchTarget | undefined {
+): ReturnType<typeof resolveTarget> | undefined {
 	if (ctx.mode !== "tui") {
 		ctx.ui.notify(`/${command} requires interactive mode`, "error");
 		return undefined;
@@ -36,20 +25,20 @@ function parseTarget(
 async function openBranch(
 	action: "Clone" | "Fork",
 	ctx: ExtensionCommandContext,
-	target: LaunchTarget,
+	target: ReturnType<typeof resolveTarget>,
 	leafId: string | null,
 	draftText?: string | null,
 ): Promise<void> {
 	let sessionFile: string | undefined;
 	try {
-		sessionFile = createBranch(ctx.sessionManager, leafId, draftText);
-		await target.adapter.launch({
-			sessionFile,
-			cwd: ctx.cwd,
-			destination: target.destination,
-		});
-		const location = target.destination === "right" ? "pane to the right"
-			: target.destination === "down" ? "pane below" : target.destination;
+		const branch = createBranch(ctx.sessionManager, leafId, draftText);
+		const { cwd, argv } = getPiInvocation(ctx.cwd, branch.file);
+		const { adapter, destination, location } = target;
+		const launch = adapter.prepareLaunch({ cwd, argv, destination });
+
+		sessionFile = branch.save();
+		await launch();
+
 		ctx.ui.notify(`Opened ${action.toLowerCase()} in a new ${location}`, "info");
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);

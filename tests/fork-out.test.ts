@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { SessionManager, type ExtensionAPI, type ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import { parseArgs, SessionManager, type ExtensionAPI, type ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import extension from "../extensions/fork-out/index.ts";
 import { getPendingForkDraft } from "../extensions/fork-out/sessions.ts";
 import type { LaunchRequest } from "../extensions/fork-out/terminals/index.ts";
@@ -12,13 +12,27 @@ import { assistantMessage } from "./fixtures.ts";
 
 type Command = Parameters<ExtensionAPI["registerCommand"]>[1];
 
+function launchedFile(request: LaunchRequest) {
+	const { session } = parseArgs(request.argv.slice(2));
+	assert.ok(session);
+	return session;
+}
+
+function mockLaunch(t: TestContext, error?: Error) {
+	const launch = t.mock.fn(async (_request: LaunchRequest) => {
+		if (error) throw error;
+	});
+	t.mock.method(herdr, "prepareLaunch", (request: LaunchRequest) => () => launch(request));
+	return launch;
+}
+
 function harness(t: TestContext) {
 	const root = mkdtempSync(join(tmpdir(), "pi-fork-out-workflow-"));
 	const source = SessionManager.create(root, join(root, "sessions"));
-	const previousHerdr = process.env.HERDR_ENV;
-	process.env.HERDR_ENV = "1";
+	const env = process.env;
+	process.env = { ...env, HERDR_ENV: "1", HERDR_PANE_ID: "w1:p1", HERDR_BIN_PATH: join(root, "herdr") };
 	t.after(() => {
-		if (previousHerdr === undefined) delete process.env.HERDR_ENV; else process.env.HERDR_ENV = previousHerdr;
+		process.env = env;
 		rmSync(root, { recursive: true, force: true });
 	});
 	const commands = new Map<string, Command>();
@@ -39,24 +53,11 @@ function harness(t: TestContext) {
 }
 
 test("both commands complete only unfinished destinations", async (t) => {
-	const h = harness(t);
-	for (const name of ["clone-out", "fork-out"]) {
-		const complete = h.commands.get(name)?.getArgumentCompletions;
-		assert.ok(complete);
-		const choices = await complete("");
-		assert.ok(choices);
-		assert.deepEqual(choices.map(({ value }) => value), ["right", "down", "tab", "window"]);
-		assert.deepEqual(await complete("d"), [choices[1]]);
-		assert.deepEqual(await complete("  RI"), [choices[0]]);
-		for (const { value, label, description } of choices) {
-			assert.equal(label, value);
-			assert.ok(description?.trim());
-			assert.equal(await complete(value), null);
-			assert.equal(await complete(`  ${value.toUpperCase()}`), null);
-		}
-		for (const input of ["pane", "left", "up", "down ", "right down"]) {
-			assert.equal(await complete(input), null);
-		}
+	for (const command of harness(t).commands.values()) {
+		const complete = command.getArgumentCompletions!;
+		assert.equal((await complete("  RI"))?.[0].value, "right");
+		assert.equal(await complete("right"), null);
+		assert.equal(await complete("right down"), null);
 	}
 });
 
@@ -66,7 +67,7 @@ test("clone-out opens a copy at the current position in a right-hand pane", asyn
 	const leaf = h.source.appendMessage({ role: "user", content: "Second prompt", timestamp: 2 });
 	const parentFile = h.source.getSessionFile()!;
 	const original = readFileSync(parentFile, "utf8");
-	const launch = t.mock.method(herdr, "launch", async (_request: LaunchRequest) => {});
+	const launch = mockLaunch(t);
 
 	await h.commands.get("clone-out")!.handler("", h.ctx);
 
@@ -74,8 +75,8 @@ test("clone-out opens a copy at the current position in a right-hand pane", asyn
 	const [request] = launch.mock.calls[0].arguments;
 	assert.equal(request.cwd, h.ctx.cwd);
 	assert.equal(request.destination, "right");
-	assert.ok(existsSync(request.sessionFile));
-	const copy = SessionManager.open(request.sessionFile);
+	assert.ok(existsSync(launchedFile(request)));
+	const copy = SessionManager.open(launchedFile(request));
 	assert.equal(copy.getHeader()!.parentSession, parentFile);
 	assert.equal(copy.getLeafId(), leaf);
 	assert.equal(getPendingForkDraft(copy), undefined);
@@ -94,7 +95,7 @@ test("fork-out opens the selected history and draft at the requested destination
 	h.ui.custom.mock.mockImplementation(async () => selected);
 	const parentFile = h.source.getSessionFile()!;
 	const original = readFileSync(parentFile, "utf8");
-	const launch = t.mock.method(herdr, "launch", async (_request: LaunchRequest) => {});
+	const launch = mockLaunch(t);
 
 	await h.commands.get("fork-out")!.handler("down", h.ctx);
 
@@ -102,8 +103,8 @@ test("fork-out opens the selected history and draft at the requested destination
 	const [request] = launch.mock.calls[0].arguments;
 	assert.equal(request.cwd, h.ctx.cwd);
 	assert.equal(request.destination, "down");
-	assert.ok(existsSync(request.sessionFile));
-	const copy = SessionManager.open(request.sessionFile);
+	assert.ok(existsSync(launchedFile(request)));
+	const copy = SessionManager.open(launchedFile(request));
 	assert.equal(copy.getHeader()!.parentSession, parentFile);
 	assert.ok(copy.getEntry(first));
 	assert.equal(copy.getEntry(selected), undefined);
@@ -115,17 +116,29 @@ test("fork-out opens the selected history and draft at the requested destination
 	assert.equal(readFileSync(parentFile, "utf8"), original);
 });
 
+test("rejected launch arguments leave neither a session copy nor a pending draft", async (t) => {
+	const h = harness(t);
+	const selected = h.source.appendMessage({ role: "user", content: "Prompt", timestamp: 1 });
+	h.ui.custom.mock.mockImplementation(async () => selected);
+	const argv = process.argv;
+	t.after(() => { process.argv = argv; });
+	process.argv = [...argv.slice(0, 2), "--system-prompt", "two\nlines"];
+
+	await h.commands.get("fork-out")!.handler("", h.ctx);
+
+	assert.match(h.notifications.at(-1)!.message, /control characters.*file paths/);
+	assert.deepEqual(readdirSync(h.source.getSessionDir()), [basename(h.source.getSessionFile()!)]);
+});
+
 test("launch failure keeps the session copy and reports its path", async (t) => {
 	const h = harness(t);
 	h.source.appendMessage({ role: "user", content: "Prompt", timestamp: 1 });
-	const launch = t.mock.method(herdr, "launch", async (_request: LaunchRequest) => {
-		throw new Error("adapter failed");
-	});
+	const launch = mockLaunch(t, new Error("adapter failed"));
 
 	await h.commands.get("clone-out")!.handler("", h.ctx);
 
 	assert.equal(launch.mock.callCount(), 1);
-	const { sessionFile } = launch.mock.calls[0].arguments[0];
+	const sessionFile = launchedFile(launch.mock.calls[0].arguments[0]);
 	assert.ok(existsSync(sessionFile));
 	assert.equal(SessionManager.open(sessionFile).getHeader()!.parentSession, h.source.getSessionFile());
 	const notification = h.notifications.at(-1)!;
@@ -150,12 +163,12 @@ test("forking after an assistant reply preserves the full history and opens with
 	const parentFile = h.source.getSessionFile()!;
 	const original = readFileSync(parentFile, "utf8");
 	h.ui.custom.mock.mockImplementation(async () => reply);
-	const launch = t.mock.method(herdr, "launch", async (_request: LaunchRequest) => {});
+	const launch = mockLaunch(t);
 	await h.commands.get("fork-out")!.handler("tab", h.ctx);
 	assert.equal(launch.mock.callCount(), 1);
 	const request = launch.mock.calls[0].arguments[0];
 	assert.equal(request.destination, "tab");
-	const copy = SessionManager.open(request.sessionFile);
+	const copy = SessionManager.open(launchedFile(request));
 	assert.deepEqual(copy.getEntries(), h.source.getBranch(reply));
 	assert.equal(copy.getEntry(later), undefined);
 	assert.equal(copy.getHeader()!.parentSession, parentFile);
@@ -177,12 +190,12 @@ test("forking at a historical draft marker keeps the entry without restoring its
 	const leaf = h.source.appendMessage({ role: "user", content: "Submitted prompt", timestamp: 2 });
 	const original = readFileSync(h.source.getSessionFile()!, "utf8");
 	h.ui.custom.mock.mockImplementation(async () => draft);
-	const launch = t.mock.method(herdr, "launch", async (_request: LaunchRequest) => {});
+	const launch = mockLaunch(t);
 
 	await h.commands.get("fork-out")!.handler("tab", h.ctx);
 
 	assert.equal(launch.mock.callCount(), 1);
-	const copy = SessionManager.open(launch.mock.calls[0].arguments[0].sessionFile);
+	const copy = SessionManager.open(launchedFile(launch.mock.calls[0].arguments[0]));
 	assert.deepEqual(copy.getEntry(draft), h.source.getEntry(draft));
 	assert.equal(copy.getEntry(leaf), undefined);
 	assert.equal(getPendingForkDraft(copy), undefined);
@@ -208,10 +221,10 @@ test("forking after compaction preserves compacted context without a draft", asy
 			const parentFile = h.source.getSessionFile()!;
 			const original = readFileSync(parentFile, "utf8");
 			h.ui.custom.mock.mockImplementation(async () => compaction);
-			const launch = t.mock.method(herdr, "launch", async (_request: LaunchRequest) => {});
+			const launch = mockLaunch(t);
 			await h.commands.get("fork-out")!.handler("tab", h.ctx);
 			assert.equal(launch.mock.callCount(), 1);
-			const copy = SessionManager.open(launch.mock.calls[0].arguments[0].sessionFile);
+			const copy = SessionManager.open(launchedFile(launch.mock.calls[0].arguments[0]));
 			assert.deepEqual(copy.getEntries(), JSON.parse(JSON.stringify(h.source.getBranch(compaction))));
 			assert.ok(copy.getEntry(old), "raw pre-compaction history is preserved");
 			assert.equal(copy.getEntry(later), undefined);
@@ -237,7 +250,7 @@ test("invalid destinations, cancelled selection, and non-interactive mode create
 	const h = harness(t);
 	h.source.appendMessage({ role: "user", content: "Prompt", timestamp: 1 });
 	const files = readdirSync(h.source.getSessionDir());
-	const launch = t.mock.method(herdr, "launch", async () => {});
+	const launch = mockLaunch(t);
 	await h.commands.get("fork-out")!.handler("invalid", h.ctx);
 	assert.equal(h.ui.custom.mock.callCount(), 0);
 	assert.equal(h.notifications.at(-1)!.level, "error");

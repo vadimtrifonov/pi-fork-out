@@ -3,23 +3,41 @@ import { herdr } from "./herdr.ts";
 import { rex } from "./rex.ts";
 import { windowsTerminal } from "./windows-terminal.ts";
 
-export type Destination = "right" | "down" | "tab" | "window";
+const destinations = [
+	{ value: "right", location: "pane to the right" },
+	{ value: "down", location: "pane below" },
+	{ value: "tab", location: "tab" },
+	{ value: "window", location: "terminal window" },
+] as const;
+
+type Destination = typeof destinations[number]["value"];
 
 export interface LaunchRequest {
-	sessionFile: string;
+	argv: string[];
 	cwd: string;
 	destination: Destination;
 }
 
 export interface TerminalAdapter {
 	isCurrent(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): boolean;
-	// Resolves after dispatch, not a guarantee that the launched program is ready.
-	launch(request: LaunchRequest): Promise<void>;
+	// Validate before the session is written. Dispatch only after the file exists.
+	prepareLaunch(request: LaunchRequest): () => Promise<void>;
 }
 
-export interface LaunchTarget {
-	adapter: TerminalAdapter;
-	destination: Destination;
+function windowTerminal(platform: NodeJS.Platform) {
+	return platform === "win32" ? windowsTerminal : platform === "darwin" ? ghostty : undefined;
+}
+
+function availableDestinations(platform: NodeJS.Platform) {
+	return destinations.filter(({ value }) => value !== "window" || windowTerminal(platform));
+}
+
+export function completeDestination(prefix: string, platform = process.platform) {
+	const query = prefix.trimStart().toLowerCase();
+	const matches = availableDestinations(platform)
+		.filter(({ value }) => value !== query && value.startsWith(query))
+		.map(({ value, location }) => ({ value, label: value, description: `New ${location}` }));
+	return matches.length ? matches : null;
 }
 
 // Multiplexers own panes and tabs even when an outer terminal's environment is inherited.
@@ -29,21 +47,22 @@ export function resolveTarget(
 	args: string,
 	platform = process.platform,
 	env: NodeJS.ProcessEnv = process.env,
-): LaunchTarget {
-	const destination = args.trim().toLowerCase() || "right";
-	if (destination === "window") {
-		if (platform === "win32") return { adapter: windowsTerminal, destination };
-		if (platform === "darwin") return { adapter: ghostty, destination };
-		throw new Error("Opening a terminal window requires Ghostty on macOS or Windows Terminal on Windows");
+) {
+	const input = args.trim().toLowerCase() || "right";
+	const choices = availableDestinations(platform);
+	const target = choices.find(({ value }) => value === input);
+	if (!target) {
+		if (input === "window") {
+			throw new Error("Opening a terminal window requires Ghostty on macOS or Windows Terminal on Windows");
+		}
+		throw new Error(`Available destinations: ${choices.map(({ value }) => value).join(", ")} (default: right)`);
 	}
-	if (destination !== "right" && destination !== "down" && destination !== "tab") {
-		throw new Error("Use right, down, tab, or window (default: right)");
-	}
-	const adapter = adapters.find((candidate) => candidate.isCurrent(env, platform));
+	const adapter = target.value === "window" ? windowTerminal(platform)
+		: adapters.find((candidate) => candidate.isCurrent(env, platform));
 	if (!adapter) {
 		const terminals = platform === "win32" ? "Herdr, Rex, or Windows Terminal"
 			: platform === "darwin" ? "Herdr, Rex, or Ghostty" : "Herdr or Rex";
 		throw new Error(`Run this command inside ${terminals} to create a pane or tab`);
 	}
-	return { adapter, destination };
+	return { adapter, destination: target.value, location: target.location };
 }

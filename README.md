@@ -29,6 +29,7 @@ In `/fork-out`, selecting a user message forks before it and restores its text a
 
 ## Limits
 
+- If you use `--api-key`, forks and clones fall back to Pi’s default credentials.
 - In Ghostty and Rex, new Pi sessions don’t inherit environment variables set only in the current shell.
 - On Windows, Herdr panes must run PowerShell; `cmd.exe` is not supported.
 

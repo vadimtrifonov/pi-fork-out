@@ -1,6 +1,6 @@
-import { execFile } from "node:child_process";
+import { runCli } from "./cli.ts";
 import type { TerminalAdapter } from "./index.ts";
-import { getPiInvocation } from "./pi-command.ts";
+import { checkInput, quoteShell } from "./shell-input.ts";
 
 // Pass data as argv, never interpolate it into AppleScript source.
 const script = `on run argv
@@ -33,32 +33,16 @@ const script = `on run argv
 	end tell
 end run`;
 
-function quote(value: string): string {
-	return "'" + value.replaceAll("'", "'\\''") + "'";
-}
-
 export const ghostty: TerminalAdapter = {
 	isCurrent: (env, platform) => platform === "darwin" && env.TERM_PROGRAM === "ghostty",
-	launch({ sessionFile, cwd, destination }) {
-		const command = [...getPiInvocation(), "--session", sessionFile].map(quote).join(" ");
-		// Startup files may change directories; restore the session cwd before launching Pi.
-		const input = `cd -- ${quote(cwd)} && ${command}`;
-		// Ghostty paste processing rewrites control characters.
-		if (/[\x00-\x1f\x7f]/.test(input)) {
-			throw new Error("Ghostty: paths cannot contain ASCII control characters.");
-		}
-		// macOS canonical input holds 1,024 bytes; reserve one for Enter before the shell is ready.
-		if (Buffer.byteLength(input, "utf8") > 1023) {
-			throw new Error("Ghostty: launch command exceeds the 1,023-byte macOS terminal input limit.");
-		}
-		return new Promise<void>((resolve, reject) => {
-			execFile("/usr/bin/osascript", ["-e", script, destination, cwd, input], {
-				encoding: "utf8", timeout: 30_000,
-			}, (error, _stdout, stderr) => {
-				if (error) {
-					reject(new Error(`Ghostty: ${stderr.trim() || error.message}\nRequires Ghostty 1.3+ with AppleScript enabled and macOS Automation permission.`));
-				} else resolve();
+	prepareLaunch({ argv, cwd, destination }) {
+		// Startup files may change directories; restore the launch cwd before starting Pi.
+		const input = `cd -- ${quoteShell(cwd)} && ${argv.map(quoteShell).join(" ")}`;
+		checkInput("Ghostty", input, "darwin");
+		return async () => {
+			await runCli("/usr/bin/osascript", ["-e", script, destination, cwd, input]).catch((error: Error) => {
+				throw new Error(`Ghostty: ${error.message}\nRequires Ghostty 1.3+ with AppleScript enabled and macOS Automation permission.`);
 			});
-		});
+		};
 	},
 };

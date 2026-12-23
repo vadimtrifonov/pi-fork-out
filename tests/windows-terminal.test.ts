@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import childProcess, { type SpawnOptions } from "node:child_process";
-import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { syncBuiltinESMExports } from "node:module";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
 import { windowsTerminal } from "../extensions/fork-out/terminals/windows-terminal.ts";
 
-const request = { destination: "tab" as const, cwd: "project folder", sessionFile: "session path 'Ω & [brackets] $value.jsonl" };
+const request = {
+	destination: "tab" as const, cwd: "project folder",
+	argv: ["node.exe", "pi.js", "--session", "session path 'Ω & [brackets] $value.jsonl", "--system-prompt", "read; do not edit"],
+};
 
 function mockSpawn(t: TestContext, error?: Error) {
 	const calls: { command: string; args: string[]; options: SpawnOptions }[] = [];
@@ -39,12 +39,12 @@ test("Windows Terminal launches each destination without inheriting multiplexer 
 		{ destination: "window", args: ["--window", "new", "new-tab"], windowsHide: false },
 	] as const;
 	for (const { destination, args, windowsHide } of destinations) {
-		await windowsTerminal.launch({ ...request, destination });
+		await windowsTerminal.prepareLaunch({ ...request, destination })();
 		const call = calls.at(-1)!;
 		assert.equal(call.command, "wt.exe");
 		assert.deepEqual(call.args, [
 			...args, "--startingDirectory", request.cwd,
-			process.execPath, resolve(process.argv[1]), "--session", request.sessionFile,
+			...request.argv.slice(0, -1), "read\\; do not edit",
 		]);
 		assert.equal(call.options.windowsHide, windowsHide);
 		assert.equal(call.options.detached, true);
@@ -58,19 +58,25 @@ test("Windows Terminal launches each destination without inheriting multiplexer 
 	assert.equal(unref.mock.callCount(), destinations.length);
 });
 
-test("Windows Terminal reports spawn failures", async (t) => {
-	const { unref } = mockSpawn(t, new Error("spawn failed"));
-	await assert.rejects(windowsTerminal.launch(request), /spawn failed/);
-	assert.equal(unref.mock.callCount(), 0);
+test("Windows Terminal reconstructs quoted, empty, and trailing-backslash arguments without swallowing restrictions", async (t) => {
+	const { calls } = mockSpawn(t);
+	const argv = [
+		"node", "pi.js", "--append-system-prompt", 'Reply "yes or no"; only', "--system-prompt", "",
+		"--skill", "C:\\My Skills\\", "--no-tools",
+	];
+	await windowsTerminal.prepareLaunch({ ...request, argv })();
+	assert.deepEqual(calls[0].args.slice(-argv.length), [
+		"node", "pi.js", "--append-system-prompt", 'Reply \\"yes or no\\"\\; only', "--system-prompt", '""',
+		"--skill", "C:\\My Skills\\\\", "--no-tools",
+	]);
+	for (const value of ["%PATH%", "a%20b%20c"]) {
+		assert.throws(() => windowsTerminal.prepareLaunch({ ...request, argv: [...argv, "--system-prompt", value] }), /Not launching Pi: Windows Terminal may expand/);
+	}
+	assert.equal(calls.length, 1);
 });
 
-test("Windows Terminal rejects a missing Pi entrypoint before launching", (t) => {
-	const { calls } = mockSpawn(t);
-	const previousEntry = process.argv[1];
-	t.after(() => { process.argv[1] = previousEntry; });
-	process.argv[1] = join(tmpdir(), `pi-fork-out-missing-${randomUUID()}`, "cli.js");
-	assert.throws(() => windowsTerminal.launch(request), {
-		message: "The Pi CLI entrypoint is no longer available. Restart Pi and try again.",
-	});
-	assert.equal(calls.length, 0);
+test("Windows Terminal reports spawn failures", async (t) => {
+	const { unref } = mockSpawn(t, new Error("spawn failed"));
+	await assert.rejects(windowsTerminal.prepareLaunch(request)(), /spawn failed/);
+	assert.equal(unref.mock.callCount(), 0);
 });
