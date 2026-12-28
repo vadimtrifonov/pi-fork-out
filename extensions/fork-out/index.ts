@@ -34,6 +34,14 @@ async function openBranch(
 }
 
 export default function (pi: ExtensionAPI) {
+	pi.on("before_agent_start", (event, ctx) => {
+		const header = ctx.sessionManager.getHeader();
+		if (!header?.parentSession || !("forkOutSharedHistory" in header) || !header.forkOutSharedHistory) return;
+
+		event.systemPromptOptions.sections.fork =
+			`This session branched at ${header.timestamp}. Earlier history is shared with the parent session.`;
+	});
+
 	pi.on("session_start", async (_event, ctx) => {
 		if (ctx.mode !== "tui") return;
 		const draft = await takeDraft(ctx.sessionManager);

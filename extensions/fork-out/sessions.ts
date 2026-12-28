@@ -2,7 +2,9 @@ import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { open, readFile, unlink } from "node:fs/promises";
 import { resolve } from "node:path";
 import { contentText } from "@earendil-works/pi-ai";
-import { parseSessionEntries, SessionManager, type ExtensionContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
+import {
+	convertToLlm, parseSessionEntries, SessionManager, type ExtensionContext, type SessionEntry,
+} from "@earendil-works/pi-coding-agent";
 
 type SessionSource = ExtensionContext["sessionManager"];
 
@@ -22,12 +24,14 @@ export function getConversation(source: SessionSource) {
 // The first interactive open consumes the marker, even when recovering a failed launch with /resume.
 const draftSuffix = ".pi-fork-out-draft";
 
-function branchEntries(source: SessionSource, leafId: string | null) {
-	if (leafId === null) return [];
+function copyBranch(source: SessionSource, leafId: string | null) {
+	if (leafId === null) return { entries: [], sharedHistory: false };
 	// Let Pi resolve labels and compactions without replacing the running session.
 	const snapshot = SessionManager.inMemory(source.getCwd(), undefined, source.getEntries());
 	snapshot.createBranchedSession(leafId);
-	return snapshot.getEntries();
+	// A fork before the first prompt may copy only setup or excluded shell commands.
+	const sharedHistory = convertToLlm(snapshot.buildSessionContext().messages).some(m => m.role !== "system");
+	return { entries: snapshot.getEntries(), sharedHistory };
 }
 
 export function createBranch(conversation: ReturnType<typeof getConversation>, forkAt?: SessionEntry) {
@@ -45,7 +49,9 @@ export function createBranch(conversation: ReturnType<typeof getConversation>, f
 	return {
 		file,
 		save() {
-			const lines = [header, ...branchEntries(source, leafId)].map((entry) => {
+			const { entries, sharedHistory } = copyBranch(source, leafId);
+			const child = { ...header, forkOutSharedHistory: sharedHistory };
+			const lines = [child, ...entries].map((entry) => {
 				// Preserve links without copying discarded prompts from older forks into share exports.
 				if (entry.type === "custom" && entry.customType === "pi-fork-out-fork-draft") {
 					return JSON.stringify({ ...entry, data: undefined });

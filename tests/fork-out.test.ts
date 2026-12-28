@@ -3,8 +3,12 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { parseArgs, SessionManager, type ExtensionAPI, type ExtensionCommandContext, type SessionStartEvent } from "@earendil-works/pi-coding-agent";
+import {
+	parseArgs, SessionManager, type BeforeAgentStartEvent,
+	type ExtensionAPI, type ExtensionCommandContext, type ExtensionHandler, type SessionStartEvent,
+} from "@earendil-works/pi-coding-agent";
 import extension from "../extensions/fork-out/index.ts";
+import { createBranch, getConversation } from "../extensions/fork-out/sessions.ts";
 import type { LaunchRequest } from "../extensions/fork-out/terminals/index.ts";
 import { herdr } from "../extensions/fork-out/terminals/herdr.ts";
 import { assistantMessage } from "./fixtures.ts";
@@ -36,7 +40,10 @@ function harness(t: TestContext) {
 	});
 	const commands = new Map<string, Command>();
 	const notifications: { message: string; level?: string }[] = [];
-	let start!: (event: SessionStartEvent, ctx: ExtensionCommandContext) => void | Promise<void>;
+	const handlers = {} as {
+		session_start: ExtensionHandler<SessionStartEvent>;
+		before_agent_start: ExtensionHandler<BeforeAgentStartEvent>;
+	};
 	const ui = {
 		notify(message: string, level?: string) { notifications.push({ message, level }); },
 		custom: t.mock.fn(async (): Promise<string | undefined> => undefined),
@@ -44,13 +51,18 @@ function harness(t: TestContext) {
 	};
 	const ctx = { cwd: root, mode: "tui", sessionManager: source, ui } as unknown as ExtensionCommandContext;
 	extension({
-		on(_event: string, handler: typeof start) { start = handler; },
+		on<K extends keyof typeof handlers>(event: K, handler: (typeof handlers)[K]) { handlers[event] = handler; },
 		registerCommand(name: string, command: Command) { commands.set(name, command); },
 	} as unknown as ExtensionAPI);
 	return {
 		source, ctx, ui, commands, notifications,
+		async forkNote(sessionManager = ctx.sessionManager) {
+			const event = { type: "before_agent_start", systemPromptOptions: { sections: {} } } as BeforeAgentStartEvent;
+			await handlers.before_agent_start(event, { ...ctx, sessionManager });
+			return event.systemPromptOptions.sections.fork;
+		},
 		start(reason: SessionStartEvent["reason"] = "startup") {
-			return start({ type: "session_start", reason }, ctx);
+			return handlers.session_start({ type: "session_start", reason }, ctx);
 		},
 	};
 }
@@ -162,7 +174,7 @@ test("forking at an assistant response includes the reply but not later messages
 	assert.equal(h.ui.setEditorText.mock.callCount(), 0);
 });
 
-test("forking at the first prompt opens an empty history and restores text only in the TUI", async (t) => {
+test("forking before the first prompt restores the draft without claiming shared history", async (t) => {
 	const h = harness(t);
 	const first = h.source.appendMessage({
 		role: "user", content: [{ type: "text", text: "Part " }, { type: "text", text: "two" }], timestamp: 1,
@@ -179,6 +191,29 @@ test("forking at the first prompt opens an empty history and restores text only 
 	h.ctx.mode = "tui";
 	await h.start();
 	assert.deepEqual(h.ui.setEditorText.mock.calls[0].arguments, ["Part two"]);
+	assert.equal(await h.forkNote(), undefined);
+});
+
+test("a fork note requires shared conversation, not just copied entries", async (t) => {
+	const { source, forkNote } = harness(t);
+	source.appendMessage({
+		role: "bashExecution", command: "pwd", output: source.getCwd(), exitCode: 0, cancelled: false,
+		truncated: false, excludeFromContext: true, timestamp: 1,
+	});
+	const first = source.appendMessage({ role: "user", content: "First", timestamp: 2 });
+	assert.equal(await forkNote(), undefined);
+
+	// The fork inherited only an excluded command. Its edited prompt is shared by the next clone.
+	const fork = SessionManager.open(createBranch(getConversation(source), source.getEntry(first)!).save());
+	fork.appendMessage({ role: "user", content: "Edited", timestamp: 3 });
+	assert.equal(await forkNote(fork), undefined);
+
+	const file = createBranch(getConversation(fork)).save();
+	const clone = SessionManager.open(file);
+	clone.appendCompaction("Summary", null, 500);
+	const note = await forkNote(SessionManager.open(file));
+	const timestamp = clone.getHeader()!.timestamp;
+	assert.equal(note, `This session branched at ${timestamp}. Earlier history is shared with the parent session.`);
 });
 
 test("invalid destinations, cancelled selection, and non-interactive mode create no copies or launches", async (t) => {
